@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import csv
+import io
+import re
 import sqlite3
 from statistics import median
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 import streamlit as st
@@ -98,6 +101,130 @@ def read_snapshots() -> list[sqlite3.Row]:
         return db.execute("SELECT * FROM snapshots ORDER BY collected_at").fetchall()
 
 
+STUDIO_COLUMN_ALIASES = {
+    "video_url": {"video_url", "video link"},
+    "collected_at": {"collected_at", "post time"},
+    "views": {"views", "total views"},
+    "likes": {"likes", "total likes"},
+    "comments": {"comments", "total comments"},
+    "shares": {"shares", "total shares"},
+    "followers": {"followers"},
+    "title": {"title", "video title"},
+}
+
+
+def normalize_column_name(value: str | None) -> str:
+    return " ".join((value or "").strip().casefold().replace("_", " ").split())
+
+
+def valid_tiktok_video_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+        hostname = (parsed.hostname or "").casefold()
+        return (
+            parsed.scheme == "https"
+            and hostname in {"tiktok.com", "www.tiktok.com"}
+            and "/video/" in parsed.path
+            and parsed.path.rstrip("/").split("/video/")[-1].isdigit()
+        )
+    except ValueError:
+        return False
+
+
+def parse_post_time(value: str) -> str:
+    text = value.strip()
+    if not text:
+        raise ValueError("thiếu Post time/collected_at")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.isoformat(sep=" ")
+    except ValueError:
+        for fmt in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y", "%B %d, %Y", "%b %d, %Y"):
+            try:
+                return datetime.strptime(text, fmt).isoformat(sep=" ")
+            except ValueError:
+                pass
+        # TikTok Studio sometimes omits the year. Keep its exact month/day text
+        # instead of inventing a year or substituting the export-time column.
+        for fmt in ("%B %d", "%b %d"):
+            try:
+                datetime.strptime(text, fmt)
+                return text
+            except ValueError:
+                pass
+    raise ValueError(f"Post time không hợp lệ: {text!r}")
+
+
+def parse_nonnegative_integer(value: str, column: str) -> int | None:
+    text = value.strip()
+    if not text:
+        return None
+    normalized = text.replace(" ", "")
+    if normalized.isdigit():
+        return int(normalized)
+    if re.fullmatch(r"\d{1,3}(,\d{3})+", normalized):
+        return int(normalized.replace(",", ""))
+    else:
+        raise ValueError(f"{column} phải là số nguyên không âm, nhận được {text!r}")
+
+
+def parse_studio_csv(csv_bytes: bytes) -> tuple[list[dict], list[str], str]:
+    """Parse both TikTok Studio Content.csv and the original normalized CSV format."""
+    try:
+        text = csv_bytes.decode("utf-8-sig")
+        reader = csv.DictReader(io.StringIO(text))
+        headers = reader.fieldnames or []
+        normalized_headers = {normalize_column_name(header): header for header in headers}
+        selected = {}
+        for target, aliases in STUDIO_COLUMN_ALIASES.items():
+            for alias in aliases:
+                source_header = normalized_headers.get(normalize_column_name(alias))
+                if source_header is not None:
+                    selected[target] = source_header
+                    break
+        missing = [name for name in ("video_url", "collected_at") if name not in selected]
+        if missing:
+            return [], ["Thiếu cột bắt buộc: " + ", ".join(missing) + ". Chấp nhận Video link/Post time hoặc video_url/collected_at."], ""
+
+        valid_rows = []
+        errors = []
+        for line_number, row in enumerate(reader, start=2):
+            if not row or all(value is None or not str(value).strip() for value in row.values()):
+                continue
+            try:
+                video_url = (row.get(selected["video_url"]) or "").strip()
+                if not valid_tiktok_video_url(video_url):
+                    raise ValueError(f"Video link không phải URL video TikTok hợp lệ: {video_url!r}")
+                collected_at = parse_post_time(row.get(selected["collected_at"]) or "")
+                metrics = {
+                    metric: parse_nonnegative_integer(row.get(header) or "", header)
+                    for metric, header in selected.items()
+                    if metric in {"views", "likes", "comments", "shares", "followers"}
+                }
+                title = (row.get(selected["title"]) or "").strip() or None if "title" in selected else None
+                valid_rows.append({"video_url": video_url, "collected_at": collected_at, "title": title, **metrics})
+            except ValueError as exc:
+                errors.append(f"Dòng {line_number}: {exc}")
+        return valid_rows, errors, "TikTok Studio Content.csv" if "video link" in normalized_headers else "CSV chuẩn hóa cũ"
+    except (UnicodeDecodeError, csv.Error) as exc:
+        return [], [f"Không đọc được CSV: {exc}"], ""
+
+
+def save_studio_rows(rows: list[dict], source: str) -> int:
+    saved = 0
+    with connect() as db:
+        for row in rows:
+            db.execute("""INSERT INTO videos(url, title, source, first_seen_at, last_seen_at)
+                VALUES(?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
+                title=COALESCE(excluded.title, videos.title), last_seen_at=excluded.last_seen_at""",
+                       (row["video_url"], row["title"], source, row["collected_at"], row["collected_at"]))
+            db.execute("""INSERT INTO snapshots(video_url,collected_at,source,views,likes,comments,shares,followers)
+                VALUES(?,?,?,?,?,?,?,?)""", (row["video_url"], row["collected_at"], source,
+                row.get("views"), row.get("likes"), row.get("comments"), row.get("shares"), row.get("followers")))
+            saved += 1
+    return saved
+
+
 st.set_page_config(page_title="PEAN AI · TikTok Analytics", page_icon="🌱", layout="wide")
 init_db()
 st.title("🌱 PEAN AI")
@@ -133,31 +260,22 @@ with tab_public:
 with tab_studio:
     st.subheader("Nhập báo cáo TikTok Studio")
     st.write("Sau khi tự đăng nhập TikTok Studio và xuất báo cáo CSV, tải tệp lên tại đây. Không cung cấp thông tin đăng nhập cho PEAN AI.")
-    st.markdown("CSV cần các cột `video_url`, `collected_at` và tối thiểu một trong: `views`, `likes`, `comments`, `shares`, `followers`. Ngày có thể ở dạng YYYY-MM-DD. Trường bị thiếu được để trống.")
+    st.markdown("Hỗ trợ `Content.csv` (`Video link`, `Post time`, `Total views`, `Total likes`, `Total comments`, `Total shares`, `Video title`) và CSV cũ (`video_url`, `collected_at`, `views`, `likes`, `comments`, `shares`, `followers`). Tên cột không phân biệt hoa thường. Cột `Time` của Content.csv bị bỏ qua; chỉ `Post time` được dùng làm ngày video. Follower không bắt buộc; dữ liệu chỉ số bị trống được lưu là NULL.")
     uploaded = st.file_uploader("Chọn CSV đã xuất từ TikTok Studio", type=["csv"])
     if uploaded is not None:
-        import csv
-        import io
-        try:
-            records = list(csv.DictReader(io.StringIO(uploaded.getvalue().decode("utf-8-sig"))))
-            if records and {"video_url", "collected_at"}.issubset(records[0].keys()):
-                st.dataframe(records[:20], use_container_width=True, hide_index=True)
-                if st.button("Lưu snapshot vào SQLite"):
-                    saved = 0
-                    with connect() as db:
-                        for row in records:
-                            video_url = (row.get("video_url") or "").strip()
-                            if not video_url:
-                                continue
-                            db.execute("INSERT OR IGNORE INTO videos(url, source, first_seen_at, last_seen_at) VALUES(?,?,?,?)", (video_url, "TikTok Studio CSV", row.get("collected_at", ""), row.get("collected_at", "")))
-                            db.execute("""INSERT INTO snapshots(video_url,collected_at,source,views,likes,comments,shares,followers)
-                                VALUES(?,?,?,?,?,?,?,?)""", (video_url, row.get("collected_at", "").strip(), "TikTok Studio CSV", *[int(row[k]) if (row.get(k) or "").strip().isdigit() else None for k in ("views", "likes", "comments", "shares", "followers")]))
-                            saved += 1
-                    st.success(f"Đã lưu {saved} dòng snapshot. Giá trị không có hoặc không hợp lệ được lưu là NULL.")
-            else:
-                st.error("Thiếu cột bắt buộc video_url hoặc collected_at.")
-        except (UnicodeDecodeError, csv.Error) as exc:
-            st.error(f"Không đọc được CSV: {exc}")
+        valid_rows, import_errors, import_source = parse_studio_csv(uploaded.getvalue())
+        if valid_rows:
+            st.caption(f"Định dạng nhận diện: {import_source}. Dòng hợp lệ: {len(valid_rows)}; dòng lỗi: {len(import_errors)}.")
+            st.dataframe(valid_rows[:20], use_container_width=True, hide_index=True)
+        if import_errors:
+            st.error("Có lỗi cần xử lý:")
+            for error in import_errors:
+                st.write(f"- {error}")
+        if valid_rows and st.button(f"Lưu {len(valid_rows)} video hợp lệ vào SQLite"):
+            saved = save_studio_rows(valid_rows, import_source)
+            st.success(f"Đã nhập thành công {saved} video. Dữ liệu cũ được giữ nguyên; mỗi lần nhập tạo snapshot mới.")
+            if import_errors:
+                st.warning(f"Bỏ qua {len(import_errors)} dòng lỗi; các dòng hợp lệ đã được lưu.")
     else:
         st.caption("Chưa nhập dữ liệu TikTok Studio. Các chỉ số hiện được đánh dấu là chưa có dữ liệu.")
 
