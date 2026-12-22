@@ -13,15 +13,15 @@ Streamlit (app.py) ── TikTok oEmbed (từng URL video do người dùng nh�
         ├── CSV do người dùng xuất từ TikTok Studio
         ▼
 SQLite cục bộ (data/pean_ai.sqlite3)
-        │
-        ▼
-Dashboard tổng quan và báo cáo
+        ├── snapshots: hiệu suất theo video
+        └── daily_channel_stats: Overview.csv theo ngày, tách khỏi video
 ```
 
 - **Giao diện:** Streamlit, Python; chạy cục bộ, không cần dịch vụ trả phí.
 - **Nguồn công khai hiện có:** endpoint oEmbed chính thức cho từng URL video do người dùng nhập. Đây là thông tin nhúng cơ bản, không phải API analytics; không tự khám phá danh sách video, lượt xem hay ngày đăng.
 - **Nguồn công khai có thể mở rộng:** TikTok Display API có endpoint list video và trả metadata như mô tả, thời gian đăng cùng một số số đếm. Cần TikTok Developer account, Login Kit/TikTok API product được duyệt, scope `video.list` và người dùng OAuth cho ứng dụng. Chưa bật vì cần đăng ký/duyệt và xử lý token OAuth an toàn. [Tài liệu Display API](https://developers.tiktok.com/docs/en/display-api-overview) · [Điều kiện](https://developers.tiktok.com/docs/en/display-api-get-started)
 - **TikTok Studio:** người dùng tải CSV sau khi tự đăng nhập; PEAN AI chỉ đọc tệp được chọn. Không có cookie, mật khẩu hoặc tự động hóa phiên đăng nhập.
+- **Overview.csv:** lưu số liệu toàn kênh riêng vào `daily_channel_stats`, cập nhật/upsert theo ngày và vẽ biểu đồ lượt xem video, lượt xem hồ sơ, lượt thích, bình luận, chia sẻ.
 - **Lưu trữ:** SQLite trong `data/`; mỗi lần oEmbed thêm bản ghi lịch sử `public_observations`; mỗi dòng Studio thêm snapshot, không cập nhật đè snapshot cũ.
 - **Phân tích:** chênh lệch follower giữa snapshots và so sánh lượt xem trên/dưới trung vị giữa những video có snapshot. Đây là đánh giá tương đối; snapshot ở thời điểm khác nhau hạn chế khả năng so sánh.
 
@@ -45,7 +45,7 @@ Nút **Mở hồ sơ TikTok @peannhatchu** mở trang để bạn tự xem bằn
 
 ## Nhập TikTok Studio
 
-Sau khi tự đăng nhập TikTok Studio và xuất báo cáo, chọn CSV trong tab **TikTok Studio**. Giai đoạn khung này nhận định dạng CSV chuẩn hóa với các cột:
+Sau khi tự đăng nhập TikTok Studio và xuất báo cáo, chọn CSV trong tab **TikTok Studio**. Hỗ trợ Content.csv với `Video link`, `Post time`, các cột `Total ...`, `Video title`, cùng CSV chuẩn hóa cũ với các cột:
 
 | Cột | Bắt buộc | Nội dung |
 | --- | --- | --- |
@@ -58,6 +58,12 @@ Sau khi tự đăng nhập TikTok Studio và xuất báo cáo, chọn CSV trong 
 | `followers` | Không | Số follower ghi nhận tại thời điểm snapshot |
 
 Nếu CSV Studio thực tế dùng tên cột khác, cần bổ sung bộ ánh xạ theo mẫu xuất của tài khoản trước khi nhập; dashboard không tự đoán tên cột để tránh gán sai dữ liệu. Trường rỗng/không hợp lệ được lưu là `NULL`, không chuyển thành 0.
+
+### Overview.csv
+
+Tab TikTok Studio cũng nhận `Overview.csv` với các cột `Date`, `Video Views`, `Profile Views`, `Likes`, `Comments`, `Shares` (không phân biệt hoa thường). Dữ liệu được lưu riêng trong bảng `daily_channel_stats`; nhập lại cùng ngày sẽ cập nhật hàng đó thay vì tạo bản ghi trùng. Các ngày khác đã lưu được giữ nguyên.
+
+Export hiện tại có `Date` dạng tháng-ngày không kèm năm. PEAN AI giữ nguyên nhãn và dùng khóa ngày tháng `--MM-DD`, không tự suy ra năm. Vì vậy nếu nhập dữ liệu nhiều năm, cùng một tháng-ngày sẽ cập nhật cùng một hàng; cần export có năm để phân biệt ngày xuyên nhiều năm.
 
 ## Cấu trúc
 

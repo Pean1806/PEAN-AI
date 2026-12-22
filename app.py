@@ -5,6 +5,8 @@ import csv
 import io
 import re
 import sqlite3
+import pandas as pd
+import altair as alt
 from statistics import median
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,6 +66,18 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_public_observations_url_date
             ON public_observations(video_url, collected_at);
+        CREATE TABLE IF NOT EXISTS daily_channel_stats (
+            date TEXT PRIMARY KEY,
+            date_label TEXT NOT NULL,
+            video_views INTEGER,
+            profile_views INTEGER,
+            likes INTEGER,
+            comments INTEGER,
+            shares INTEGER,
+            source TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            sort_order INTEGER NOT NULL
+        );
         """)
 
 
@@ -99,6 +113,11 @@ def read_videos() -> list[sqlite3.Row]:
 def read_snapshots() -> list[sqlite3.Row]:
     with connect() as db:
         return db.execute("SELECT * FROM snapshots ORDER BY collected_at").fetchall()
+
+
+def read_daily_channel_stats() -> list[sqlite3.Row]:
+    with connect() as db:
+        return db.execute("SELECT * FROM daily_channel_stats ORDER BY sort_order, date").fetchall()
 
 
 STUDIO_COLUMN_ALIASES = {
@@ -225,6 +244,89 @@ def save_studio_rows(rows: list[dict], source: str) -> int:
     return saved
 
 
+OVERVIEW_COLUMN_ALIASES = {
+    "date": "date",
+    "video_views": "video views",
+    "profile_views": "profile views",
+    "likes": "likes",
+    "comments": "comments",
+    "shares": "shares",
+}
+
+
+def parse_overview_date(value: str) -> tuple[str, str]:
+    label = value.strip()
+    if not label:
+        raise ValueError("thiếu Date")
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            parsed = datetime.strptime(label, fmt)
+            return parsed.strftime("%Y-%m-%d"), label
+        except ValueError:
+            pass
+    for fmt in ("%B %d", "%b %d"):
+        try:
+            parsed = datetime.strptime(label, fmt)
+            return parsed.strftime("--%m-%d"), label
+        except ValueError:
+            pass
+    raise ValueError(f"Date không hợp lệ: {label!r}")
+
+
+def parse_overview_csv(csv_bytes: bytes) -> tuple[list[dict], list[str]]:
+    try:
+        reader = csv.DictReader(io.StringIO(csv_bytes.decode("utf-8-sig")))
+        headers = {normalize_column_name(h): h for h in (reader.fieldnames or [])}
+        selected = {target: headers.get(normalize_column_name(source_name))
+                    for target, source_name in OVERVIEW_COLUMN_ALIASES.items()}
+        missing = [target for target, source_name in OVERVIEW_COLUMN_ALIASES.items()
+                   if selected[target] is None]
+        if missing:
+            return [], ["Thiếu cột bắt buộc: " + ", ".join(missing) + "."]
+
+        rows, errors, seen_dates = [], [], set()
+        for line_number, record in enumerate(reader, start=2):
+            if not record or all(value is None or not str(value).strip() for value in record.values()):
+                continue
+            try:
+                date_key, date_label = parse_overview_date(record.get(selected["date"]) or "")
+                if date_key in seen_dates:
+                    raise ValueError(f"ngày {date_label!r} bị lặp trong file")
+                metrics = {
+                    metric: parse_nonnegative_integer(record.get(selected[metric]) or "", selected[metric])
+                    for metric in ("video_views", "profile_views", "likes", "comments", "shares")
+                }
+                seen_dates.add(date_key)
+                rows.append({"date": date_key, "date_label": date_label, "sort_order": len(rows), **metrics})
+            except ValueError as exc:
+                errors.append(f"Dòng {line_number}: {exc}")
+        return rows, errors
+    except (UnicodeDecodeError, csv.Error) as exc:
+        return [], [f"Không đọc được CSV: {exc}"]
+
+
+def save_overview_rows(rows: list[dict], source: str = "TikTok Studio Overview.csv") -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    with connect() as db:
+        for row in rows:
+            db.execute("""INSERT INTO daily_channel_stats
+                (date,date_label,video_views,profile_views,likes,comments,shares,source,updated_at,sort_order)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(date) DO UPDATE SET
+                    date_label=excluded.date_label,
+                    video_views=COALESCE(excluded.video_views,daily_channel_stats.video_views),
+                    profile_views=COALESCE(excluded.profile_views,daily_channel_stats.profile_views),
+                    likes=COALESCE(excluded.likes,daily_channel_stats.likes),
+                    comments=COALESCE(excluded.comments,daily_channel_stats.comments),
+                    shares=COALESCE(excluded.shares,daily_channel_stats.shares),
+                    source=excluded.source,
+                    updated_at=excluded.updated_at,
+                    sort_order=excluded.sort_order""",
+                (row["date"], row["date_label"], row.get("video_views"), row.get("profile_views"),
+                 row.get("likes"), row.get("comments"), row.get("shares"), source, now, row["sort_order"]))
+    return len(rows)
+
+
 st.set_page_config(page_title="PEAN AI · TikTok Analytics", page_icon="🌱", layout="wide")
 init_db()
 st.title("🌱 PEAN AI")
@@ -279,6 +381,21 @@ with tab_studio:
     else:
         st.caption("Chưa nhập dữ liệu TikTok Studio. Các chỉ số hiện được đánh dấu là chưa có dữ liệu.")
 
+    st.divider()
+    st.subheader("Nhập Overview.csv · số liệu toàn kênh theo ngày")
+    st.caption("Dữ liệu này được lưu riêng trong daily_channel_stats, không nhập vào snapshots của từng video. Ngày xuất hiện trong file không có năm sẽ được giữ nguyên dưới dạng tháng-ngày, không tự suy ra năm.")
+    overview_file = st.file_uploader("Chọn Overview.csv", type=["csv"], key="overview_csv_upload")
+    if overview_file is not None:
+        daily_rows, daily_errors = parse_overview_csv(overview_file.getvalue())
+        st.caption(f"Ngày hợp lệ: {len(daily_rows)}; dòng lỗi: {len(daily_errors)}.")
+        if daily_rows:
+            st.dataframe(daily_rows[:20], use_container_width=True, hide_index=True)
+        for error in daily_errors:
+            st.error(error)
+        if daily_rows and st.button(f"Lưu/cập nhật {len(daily_rows)} ngày", key="save_overview_csv"):
+            saved_days = save_overview_rows(daily_rows)
+            st.success(f"Đã nhập/cập nhật {saved_days} ngày. Ngày đã có sẽ được cập nhật, không tạo hàng trùng; ngày khác trong SQLite được giữ nguyên.")
+
 videos = read_videos()
 snapshots = read_snapshots()
 with tab_overview:
@@ -297,6 +414,30 @@ with tab_overview:
         st.dataframe([dict(s) for s in snapshots], use_container_width=True, hide_index=True)
     else:
         st.caption("Chưa có snapshot hiệu suất. Dữ liệu oEmbed không được xem là số liệu hiệu suất.")
+    st.subheader("Xu hướng tổng kênh theo ngày · TikTok Studio Overview.csv")
+    daily_stats = read_daily_channel_stats()
+    if daily_stats:
+        latest_daily_update = max(daily_stats, key=lambda row: row["updated_at"])
+        st.caption(f"Nguồn: {latest_daily_update['source']} · Cập nhật gần nhất: {latest_daily_update['updated_at']}. Dữ liệu tổng kênh tách riêng khỏi hiệu suất từng video.")
+        chart_rows = [{"Ngày": row["date_label"], "Lượt xem video": row["video_views"],
+                       "Lượt thích": row["likes"], "Bình luận": row["comments"],
+                       "Chia sẻ": row["shares"], "Lượt xem hồ sơ": row["profile_views"]}
+                      for row in daily_stats]
+        metrics = ["Lượt xem video", "Lượt thích", "Bình luận", "Chia sẻ", "Lượt xem hồ sơ"]
+        date_order = [row["Ngày"] for row in chart_rows]
+        for start in range(0, len(metrics), 2):
+            cols = st.columns(2)
+            for col, metric in zip(cols, metrics[start:start + 2]):
+                col.markdown(f"**{metric}**")
+                metric_frame = pd.DataFrame(chart_rows)[["Ngày", metric]]
+                chart = alt.Chart(metric_frame).mark_line().encode(
+                    x=alt.X("Ngày:N", sort=date_order, title="Ngày (năm không có trong file)"),
+                    y=alt.Y(f"{metric}:Q", title=metric),
+                    tooltip=["Ngày", alt.Tooltip(f"{metric}:Q", format=",")],
+                )
+                col.altair_chart(chart, use_container_width=True)
+    else:
+        st.caption("Chưa có dữ liệu tổng kênh. Hãy nhập Overview.csv trong tab TikTok Studio.")
 
 with tab_report:
     st.subheader("Báo cáo phân tích")
