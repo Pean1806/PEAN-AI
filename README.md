@@ -1,0 +1,95 @@
+# PEAN AI
+
+Dashboard local để ghi nhận dữ liệu TikTok công khai qua nguồn chính thức và dữ liệu Analytics do chủ kênh xuất từ TikTok Studio. Ứng dụng không đăng, sửa hoặc xóa nội dung.
+
+## Kiến trúc giai đoạn đầu
+
+```text
+Trình duyệt trên MacBook
+        │
+        ▼
+Streamlit (app.py) ── TikTok oEmbed (từng URL video do người dùng nhập)
+        │
+        ├── CSV do người dùng xuất từ TikTok Studio
+        ▼
+SQLite cục bộ (data/pean_ai.sqlite3)
+        │
+        ▼
+Dashboard tổng quan và báo cáo
+```
+
+- **Giao diện:** Streamlit, Python; chạy cục bộ, không cần dịch vụ trả phí.
+- **Nguồn công khai hiện có:** endpoint oEmbed chính thức cho từng URL video do người dùng nhập. Đây là thông tin nhúng cơ bản, không phải API analytics; không tự khám phá danh sách video, lượt xem hay ngày đăng.
+- **Nguồn công khai có thể mở rộng:** TikTok Display API có endpoint list video và trả metadata như mô tả, thời gian đăng cùng một số số đếm. Cần TikTok Developer account, Login Kit/TikTok API product được duyệt, scope `video.list` và người dùng OAuth cho ứng dụng. Chưa bật vì cần đăng ký/duyệt và xử lý token OAuth an toàn. [Tài liệu Display API](https://developers.tiktok.com/docs/en/display-api-overview) · [Điều kiện](https://developers.tiktok.com/docs/en/display-api-get-started)
+- **TikTok Studio:** người dùng tải CSV sau khi tự đăng nhập; PEAN AI chỉ đọc tệp được chọn. Không có cookie, mật khẩu hoặc tự động hóa phiên đăng nhập.
+- **Lưu trữ:** SQLite trong `data/`; mỗi lần oEmbed thêm bản ghi lịch sử `public_observations`; mỗi dòng Studio thêm snapshot, không cập nhật đè snapshot cũ.
+- **Phân tích:** chênh lệch follower giữa snapshots và so sánh lượt xem trên/dưới trung vị giữa những video có snapshot. Đây là đánh giá tương đối; snapshot ở thời điểm khác nhau hạn chế khả năng so sánh.
+
+## Chạy trên MacBook
+
+Mở Terminal tại thư mục dự án và chạy:
+
+```bash
+cd "/Users/trangntt/Documents/Documents/WorkPlace/PEAN-AI"
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+streamlit run app.py
+```
+
+Dashboard mở trong trình duyệt tại địa chỉ local Streamlit in ra. Dữ liệu SQLite được tạo tự động khi mở ứng dụng. Để dừng, quay lại Terminal và nhấn `Control-C`.
+
+## Thu thập video công khai
+
+Nút **Mở hồ sơ TikTok @peannhatchu** mở trang để bạn tự xem bằng trình duyệt. Mở tab **Video công khai**, dán URL video công khai rồi chọn **Lấy thông tin công khai**. Không có cơ chế tự tìm toàn bộ video của tài khoản. Mỗi lần gọi được lưu thành một observation lịch sử; bảng video hiện thông tin mới nhất. oEmbed thường chỉ trả thông tin nhúng cơ bản và không được dùng làm Analytics.
+
+## Nhập TikTok Studio
+
+Sau khi tự đăng nhập TikTok Studio và xuất báo cáo, chọn CSV trong tab **TikTok Studio**. Giai đoạn khung này nhận định dạng CSV chuẩn hóa với các cột:
+
+| Cột | Bắt buộc | Nội dung |
+| --- | --- | --- |
+| `video_url` | Có | URL video tương ứng; dòng follower tổng có thể dùng URL kênh làm mã tham chiếu |
+| `collected_at` | Có | Thời điểm snapshot, nên dùng `YYYY-MM-DD` |
+| `views` | Không | Lượt xem |
+| `likes` | Không | Lượt thích |
+| `comments` | Không | Bình luận |
+| `shares` | Không | Chia sẻ |
+| `followers` | Không | Số follower ghi nhận tại thời điểm snapshot |
+
+Nếu CSV Studio thực tế dùng tên cột khác, cần bổ sung bộ ánh xạ theo mẫu xuất của tài khoản trước khi nhập; dashboard không tự đoán tên cột để tránh gán sai dữ liệu. Trường rỗng/không hợp lệ được lưu là `NULL`, không chuyển thành 0.
+
+## Cấu trúc
+
+```text
+PEAN-AI/
+├── app.py                 # Dashboard, nguồn oEmbed, nhập CSV và báo cáo
+├── requirements.txt       # Phụ thuộc Python
+├── README.md              # Hướng dẫn sử dụng
+├── .gitignore
+└── data/                   # SQLite tự tạo khi chạy (được Git bỏ qua)
+```
+
+## Giới hạn hiện tại
+
+- Chưa kết nối API analytics được TikTok cấp quyền riêng cho ứng dụng.
+- Việc lấy oEmbed theo từng URL không tự khám phá danh sách video của kênh.
+- Mẫu CSV là hợp đồng nhập liệu ban đầu; định dạng export thật cần được đối chiếu trước khi đưa vào sử dụng thường xuyên.
+- Chưa có dữ liệu lịch sử nên tăng trưởng follower chưa thể tính. Hãy lưu snapshot định kỳ để có thể so sánh.
+- Không tự động hóa trình duyệt để trích xuất hồ sơ/Studio. Terms của TikTok hiện nêu hạn chế scrape/crawl/export/extract bằng hệ thống tự động nếu không được chấp thuận bằng văn bản. Hãy xác minh điều khoản áp dụng cho khu vực/tài khoản của bạn trước khi tích hợp. [TikTok Terms](https://t.tiktok.com/legal/page/us/terms-of-service/en?lang=en)
+
+## Khả năng tự động hóa và xác nhận cần thiết
+
+| Chức năng | Trạng thái | Cần người dùng |
+| --- | --- | --- |
+| Mở hồ sơ công khai | Đã có; chỉ mở liên kết trong trình duyệt | Người dùng tự xem |
+| Lấy metadata bằng oEmbed | Đã có; theo URL video do người dùng nhập | Nhập URL và bấm lấy |
+| Tự quét danh sách video trên trang profile | Không triển khai; trang web scrape không phải đường truy cập đã được xác nhận | Cần API chính thức/phê duyệt nếu muốn tự động |
+| TikTok Display API | Có thể làm sau khi TikTok duyệt app/scope | Tạo developer app, hoàn tất OAuth và cấp quyền |
+| TikTok Studio Analytics | Nhập CSV thủ công hiện có | Người dùng tự đăng nhập, xuất báo cáo và tải CSV |
+| Đọc Studio qua Playwright/bot | Không triển khai do rủi ro vi phạm điều khoản và xử lý phiên đăng nhập | Cần TikTok cho phép bằng văn bản/API chính thức |
+| Lịch chạy | Chưa cấu hình | Chỉ nên bật cho nguồn API được duyệt; hiện cập nhật thủ công |
+
+## Chi phí đề xuất
+
+Chi phí giai đoạn local bằng 0 ngoài máy tính và kết nối Internet: Python, Streamlit và SQLite miễn phí. Display API không có phí công khai trong tài liệu đã xem, nhưng cần developer account/app review và không đảm bảo được duyệt. Không cần dịch vụ scraping bên thứ ba hay hosting để chạy trên MacBook.
