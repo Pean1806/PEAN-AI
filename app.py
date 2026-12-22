@@ -5,9 +5,10 @@ import csv
 import io
 import os
 import re
-import sqlite3
 import pandas as pd
 import altair as alt
+from contextlib import contextmanager
+from database import ConnectionAdapter, backend_name, check_readiness, connect as database_connect, runtime_environment
 from content_analysis import METRIC_LABELS, analyze_content
 from video_content import analyze_video_content, extract_video_frames, synthesize_content_strategy, transcribe_video_audio
 from statistics import median
@@ -20,68 +21,13 @@ import streamlit as st
 
 ROOT = Path(__file__).parent
 DB_PATH = ROOT / "data" / "pean_ai.sqlite3"
-DB_PATH.parent.mkdir(exist_ok=True)
 
 
-def connect() -> sqlite3.Connection:
-    db = sqlite3.connect(DB_PATH)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    return db
-
-
-def init_db() -> None:
-    with connect() as db:
-        db.executescript("""
-        CREATE TABLE IF NOT EXISTS videos (
-            id INTEGER PRIMARY KEY,
-            url TEXT NOT NULL UNIQUE,
-            video_id TEXT,
-            title TEXT,
-            author_name TEXT,
-            author_url TEXT,
-            thumbnail_url TEXT,
-            source TEXT NOT NULL,
-            first_seen_at TEXT NOT NULL,
-            last_seen_at TEXT NOT NULL,
-            raw_json TEXT
-        );
-        CREATE TABLE IF NOT EXISTS snapshots (
-            id INTEGER PRIMARY KEY,
-            video_url TEXT NOT NULL,
-            collected_at TEXT NOT NULL,
-            source TEXT NOT NULL,
-            views INTEGER,
-            likes INTEGER,
-            comments INTEGER,
-            shares INTEGER,
-            followers INTEGER,
-            FOREIGN KEY(video_url) REFERENCES videos(url) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_snapshots_date ON snapshots(collected_at);
-        CREATE TABLE IF NOT EXISTS public_observations (
-            id INTEGER PRIMARY KEY,
-            video_url TEXT NOT NULL,
-            collected_at TEXT NOT NULL,
-            source TEXT NOT NULL,
-            raw_json TEXT NOT NULL,
-            FOREIGN KEY(video_url) REFERENCES videos(url) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_public_observations_url_date
-            ON public_observations(video_url, collected_at);
-        CREATE TABLE IF NOT EXISTS daily_channel_stats (
-            date TEXT PRIMARY KEY,
-            date_label TEXT NOT NULL,
-            video_views INTEGER,
-            profile_views INTEGER,
-            likes INTEGER,
-            comments INTEGER,
-            shares INTEGER,
-            source TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            sort_order INTEGER NOT NULL
-        );
-        """)
+@contextmanager
+def connect():
+    backend = backend_name()
+    with database_connect(DB_PATH) as db:
+        yield ConnectionAdapter(db, backend)
 
 
 def fetch_oembed(url: str) -> dict:
@@ -91,70 +37,68 @@ def fetch_oembed(url: str) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
+def ensure_tables(*tables: str) -> None:
+    status = check_readiness(DB_PATH)
+    missing = set(status["missing_tables"])
+    unavailable = [table for table in tables if table in missing]
+    if status["backend"] is None or (status["error"] and not missing):
+        raise RuntimeError(status["error"])
+    if unavailable:
+        raise RuntimeError("Không thể dùng chức năng này; thiếu bảng: " + ", ".join(unavailable))
+
+
 def save_public(url: str, data: dict) -> None:
+    ensure_tables("videos", "public_observations")
     now = datetime.now(timezone.utc).isoformat()
     video_id = data.get("embed_product_id")
     with connect() as db:
-        db.execute("""INSERT INTO videos(url, video_id, title, author_name, author_url,
-            thumbnail_url, source, first_seen_at, last_seen_at, raw_json)
-            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
+        db.insert("videos", ("url", "video_id", "title", "author_name", "author_url",
+            "thumbnail_url", "source", "first_seen_at", "last_seen_at", "raw_json"),
+            (url, video_id, data.get("title"), data.get("author_name"),
+             data.get("author_url"), data.get("thumbnail_url"), "TikTok oEmbed",
+             now, now, json.dumps(data, ensure_ascii=False)), conflict_sql="""ON CONFLICT(url) DO UPDATE SET
             video_id=excluded.video_id, title=excluded.title, author_name=excluded.author_name,
             author_url=excluded.author_url, thumbnail_url=excluded.thumbnail_url,
-            source=excluded.source, last_seen_at=excluded.last_seen_at, raw_json=excluded.raw_json""",
-                   (url, video_id, data.get("title"), data.get("author_name"),
-                    data.get("author_url"), data.get("thumbnail_url"), "TikTok oEmbed",
-                    now, now, json.dumps(data, ensure_ascii=False)))
-        db.execute("""INSERT INTO public_observations(video_url, collected_at, source, raw_json)
-            VALUES(?,?,?,?)""", (url, now, "TikTok oEmbed", json.dumps(data, ensure_ascii=False)))
+            source=excluded.source, last_seen_at=excluded.last_seen_at, raw_json=excluded.raw_json""")
+        db.insert("public_observations", ("video_url", "collected_at", "source", "raw_json"),
+                  (url, now, "TikTok oEmbed", json.dumps(data, ensure_ascii=False)))
 
 
-def read_videos() -> list[sqlite3.Row]:
+def read_videos() -> list[dict]:
+    status = check_readiness(DB_PATH)
+    if status["backend"] is None or (status["error"] and not status["missing_tables"]) or "videos" in status["missing_tables"]:
+        return []
     with connect() as db:
         return db.execute("SELECT * FROM videos ORDER BY first_seen_at DESC").fetchall()
 
 
-def read_snapshots() -> list[sqlite3.Row]:
+def read_snapshots() -> list[dict]:
+    status = check_readiness(DB_PATH)
+    if status["backend"] is None or (status["error"] and not status["missing_tables"]) or "snapshots" in status["missing_tables"]:
+        return []
     with connect() as db:
         return db.execute("SELECT * FROM snapshots ORDER BY collected_at").fetchall()
 
 
-def read_daily_channel_stats() -> list[sqlite3.Row]:
+def read_daily_channel_stats() -> list[dict]:
+    status = check_readiness(DB_PATH)
+    if status["backend"] is None or (status["error"] and not status["missing_tables"]) or "daily_channel_stats" in status["missing_tables"]:
+        return []
     with connect() as db:
         return db.execute("SELECT * FROM daily_channel_stats ORDER BY sort_order, date").fetchall()
 
 
 def read_database_diagnostics() -> dict:
-    """Count database rows through a read-only connection; never initialize/write here."""
-    resolved_path = DB_PATH.resolve()
-    result = {"path": str(resolved_path), "videos": 0, "snapshots": 0, "daily_days": 0, "missing_tables": []}
-    if not resolved_path.is_file():
-        result["error"] = "Database file không tồn tại."
-        return result
-    uri = f"file:{quote(str(resolved_path))}?mode=ro"
-    db = sqlite3.connect(uri, uri=True)
-    try:
-        table_names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table, key in (("videos", "videos"), ("snapshots", "snapshots"), ("daily_channel_stats", "daily_days")):
-            if table not in table_names:
-                result["missing_tables"].append(table)
-                continue
-            result[key] = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-    finally:
-        db.close()
-    return result
+    readiness = check_readiness(DB_PATH)
+    counts = readiness["counts"]
+    return {"backend": readiness["backend"], "path": readiness["path"] or "Supabase PostgreSQL (đường dẫn ẩn)",
+            "videos": counts.get("videos", 0), "snapshots": counts.get("snapshots", 0),
+            "daily_days": counts.get("daily_channel_stats", 0), "missing_tables": readiness["missing_tables"],
+            "error": readiness["error"], "ready": readiness["ready"]}
 
 
 def detect_runtime_environment() -> str:
-    """Infer the hosting environment from the URL used to open this app."""
-    try:
-        host = (urlparse(st.context.url).hostname or "").casefold()
-    except Exception:
-        host = ""
-    if host == "streamlit.app" or host.endswith(".streamlit.app") or host.endswith(".streamlit.io"):
-        return "Streamlit Cloud"
-    if host in {"localhost", "127.0.0.1", "::1"}:
-        return "Local"
-    return "Không xác định" if host else "Không xác định (không đọc được URL phiên)"
+    return {"cloud": "Streamlit Cloud", "local": "Local", "unknown": "Không xác định"}[runtime_environment()]
 
 
 def get_openai_api_key() -> tuple[str, str]:
@@ -281,16 +225,15 @@ def parse_studio_csv(csv_bytes: bytes) -> tuple[list[dict], list[str], str]:
 
 
 def save_studio_rows(rows: list[dict], source: str) -> int:
+    ensure_tables("videos", "snapshots")
     saved = 0
     with connect() as db:
         for row in rows:
-            db.execute("""INSERT INTO videos(url, title, source, first_seen_at, last_seen_at)
-                VALUES(?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
-                title=COALESCE(excluded.title, videos.title), last_seen_at=excluded.last_seen_at""",
-                       (row["video_url"], row["title"], source, row["collected_at"], row["collected_at"]))
-            db.execute("""INSERT INTO snapshots(video_url,collected_at,source,views,likes,comments,shares,followers)
-                VALUES(?,?,?,?,?,?,?,?)""", (row["video_url"], row["collected_at"], source,
-                row.get("views"), row.get("likes"), row.get("comments"), row.get("shares"), row.get("followers")))
+            db.insert("videos", ("url", "title", "source", "first_seen_at", "last_seen_at"),
+                (row["video_url"], row["title"], source, row["collected_at"], row["collected_at"]), conflict_sql="""ON CONFLICT(url) DO UPDATE SET
+                title=COALESCE(excluded.title, videos.title), last_seen_at=excluded.last_seen_at""")
+            db.insert("snapshots", ("video_url", "collected_at", "source", "views", "likes", "comments", "shares", "followers"),
+                (row["video_url"], row["collected_at"], source, row.get("views"), row.get("likes"), row.get("comments"), row.get("shares"), row.get("followers")))
             saved += 1
     return saved
 
@@ -357,6 +300,7 @@ def parse_overview_csv(csv_bytes: bytes) -> tuple[list[dict], list[str]]:
 
 
 def save_overview_rows(rows: list[dict], source: str = "TikTok Studio Overview.csv") -> int:
+    ensure_tables("daily_channel_stats")
     now = datetime.now(timezone.utc).isoformat()
     with connect() as db:
         for row in rows:
@@ -379,7 +323,9 @@ def save_overview_rows(rows: list[dict], source: str = "TikTok Studio Overview.c
 
 
 st.set_page_config(page_title="PEAN AI · TikTok Analytics", page_icon="🌱", layout="wide")
-init_db()
+database_status = check_readiness(DB_PATH)
+if database_status["error"]:
+    st.error("Database chưa sẵn sàng: " + database_status["error"])
 st.title("🌱 PEAN AI")
 st.caption("Trợ lý phân tích kênh TikTok @peannhatchu · Mục tiêu dài hạn: 500.000 followers")
 st.info("Dữ liệu thật được lấy từ nguồn đã ghi rõ. Ô trống nghĩa là chưa có dữ liệu; ứng dụng không tự tạo số liệu và không đăng, sửa hay xóa nội dung TikTok.")
@@ -424,11 +370,14 @@ with tab_studio:
             st.error("Có lỗi cần xử lý:")
             for error in import_errors:
                 st.write(f"- {error}")
-        if valid_rows and st.button(f"Lưu {len(valid_rows)} video hợp lệ vào SQLite"):
-            saved = save_studio_rows(valid_rows, import_source)
-            st.success(f"Đã nhập thành công {saved} video. Dữ liệu cũ được giữ nguyên; mỗi lần nhập tạo snapshot mới.")
-            if import_errors:
-                st.warning(f"Bỏ qua {len(import_errors)} dòng lỗi; các dòng hợp lệ đã được lưu.")
+        if valid_rows and st.button(f"Lưu {len(valid_rows)} video hợp lệ"):
+            try:
+                saved = save_studio_rows(valid_rows, import_source)
+                st.success(f"Đã nhập thành công {saved} video. Dữ liệu cũ được giữ nguyên; mỗi lần nhập tạo snapshot mới.")
+                if import_errors:
+                    st.warning(f"Bỏ qua {len(import_errors)} dòng lỗi; các dòng hợp lệ đã được lưu.")
+            except Exception as exc:
+                st.error(f"Không lưu được dữ liệu ({type(exc).__name__}). Kiểm tra cấu hình và trạng thái bảng.")
     else:
         st.caption("Chưa nhập dữ liệu TikTok Studio. Các chỉ số hiện được đánh dấu là chưa có dữ liệu.")
 
@@ -444,8 +393,11 @@ with tab_studio:
         for error in daily_errors:
             st.error(error)
         if daily_rows and st.button(f"Lưu/cập nhật {len(daily_rows)} ngày", key="save_overview_csv"):
-            saved_days = save_overview_rows(daily_rows)
-            st.success(f"Đã nhập/cập nhật {saved_days} ngày. Ngày đã có sẽ được cập nhật, không tạo hàng trùng; ngày khác trong SQLite được giữ nguyên.")
+            try:
+                saved_days = save_overview_rows(daily_rows)
+                st.success(f"Đã nhập/cập nhật {saved_days} ngày. Ngày đã có sẽ được cập nhật, không tạo hàng trùng; dữ liệu các ngày khác được giữ nguyên.")
+            except Exception as exc:
+                st.error(f"Không lưu được dữ liệu ({type(exc).__name__}). Kiểm tra cấu hình và trạng thái bảng.")
 
 videos = read_videos()
 snapshots = read_snapshots()
@@ -464,6 +416,7 @@ with tab_overview:
     st.subheader("Chẩn đoán database")
     diagnostics = read_database_diagnostics()
     st.write(f"**Môi trường đang chạy:** {detect_runtime_environment()}")
+    st.write(f"**Backend:** {diagnostics['backend'] or 'Chưa cấu hình'}")
     st.code(diagnostics["path"], language=None)
     d1, d2, d3 = st.columns(3)
     d1.metric("Dòng videos", f"{diagnostics['videos']:,}")
