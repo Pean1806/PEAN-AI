@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import csv
 import io
+import os
 import re
 import sqlite3
 import pandas as pd
 import altair as alt
 from content_analysis import METRIC_LABELS, analyze_content
+from video_content import analyze_video_content, extract_video_frames, synthesize_content_strategy, transcribe_video_audio
 from statistics import median
 from datetime import datetime, timezone
 from pathlib import Path
@@ -153,6 +155,20 @@ def detect_runtime_environment() -> str:
     if host in {"localhost", "127.0.0.1", "::1"}:
         return "Local"
     return "Không xác định" if host else "Không xác định (không đọc được URL phiên)"
+
+
+def get_openai_api_key() -> tuple[str, str]:
+    """Read the key from Streamlit secrets first, then the process environment."""
+    try:
+        secret_key = st.secrets["OPENAI_API_KEY"]
+    except Exception:
+        secret_key = ""
+    if isinstance(secret_key, str) and secret_key.strip():
+        return secret_key.strip(), "st.secrets"
+    environment_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if environment_key:
+        return environment_key, "environment"
+    return "", "missing"
 
 
 STUDIO_COLUMN_ALIASES = {
@@ -544,6 +560,137 @@ with tab_analysis:
         st.markdown("#### Nhận xét và gợi ý bước tiếp theo")
         for recommendation in content_analysis["recommendations"]:
             st.write(f"- {recommendation}")
+
+    st.divider()
+    st.markdown("### Phân tích sâu nội dung video")
+    st.caption("MP4 và transcript chỉ được gửi đến OpenAI khi có API key, bạn xác nhận đồng ý và bấm nút phân tích. Kết quả chỉ giữ trong phiên Streamlit, không ghi SQLite.")
+    saved_video_urls = [video["url"] for video in videos]
+    title_by_url = {video["url"]: (video["title"] or "Chưa có tiêu đề") for video in videos}
+    selected_video_url = st.selectbox(
+        "Chọn video đã nhập vào SQLite (tùy chọn)",
+        [""] + saved_video_urls,
+        format_func=lambda value: "Chọn video..." if not value else f"{title_by_url.get(value, 'Video')} · {value}",
+        key="deep_analysis_saved_video",
+    )
+    manual_video_url = st.text_input("Hoặc nhập URL TikTok/video", placeholder="https://www.tiktok.com/@.../video/...")
+    video_url = manual_video_url.strip() or selected_video_url
+    uploaded_mp4 = st.file_uploader("Tải video MP4 (tùy chọn)", type=["mp4"], key="deep_analysis_mp4")
+    transcript_input = st.text_area("Transcript/lời thoại (có thể nhập thay MP4)", height=140, key="deep_analysis_transcript")
+    video_title_input = st.text_input("Tên video để hiển thị", value=title_by_url.get(video_url, ""), key="deep_analysis_title")
+    openai_key, api_key_source = get_openai_api_key()
+    if not openai_key:
+        st.info("Chưa cấu hình OPENAI_API_KEY. Streamlit Cloud: thêm key trong App settings → Secrets. Chạy local: đặt biến môi trường OPENAI_API_KEY hoặc dùng .streamlit/secrets.toml (file này bị Git ignore).")
+        with st.expander("Xem mẫu cấu hình an toàn"):
+            st.write("Trong Secrets, tạo mục OPENAI_API_KEY và đặt giá trị key tại đó. Không dán key vào app.py, README hoặc commit Git.")
+    else:
+        st.caption(f"API key đã được nạp từ {api_key_source}; giá trị không hiển thị.")
+    consent_external = st.checkbox("Tôi đồng ý gửi transcript và/hoặc khung hình MP4 tới OpenAI API; API có thể tính phí.", key="deep_analysis_api_consent")
+    if video_url and not uploaded_mp4 and not transcript_input.strip():
+        st.info("Chỉ có URL thì PEAN AI chưa xem được nội dung. Hãy tải MP4 hoặc nhập transcript; URL sẽ chỉ dùng làm liên kết tham chiếu.")
+    if st.button("Phân tích video", key="run_deep_video_analysis"):
+        if video_url and not valid_tiktok_video_url(video_url):
+            st.error("URL video cần có dạng https://www.tiktok.com/@.../video/123...")
+        elif not uploaded_mp4 and not transcript_input.strip():
+            st.warning("Chưa có nội dung để phân tích. URL một mình không được xem là video.")
+        elif not openai_key.strip():
+            st.warning("Cấu hình OPENAI_API_KEY trong st.secrets hoặc biến môi trường để chạy phân tích. App không gửi request khi thiếu key.")
+        elif not consent_external:
+            st.warning("Cần xác nhận trước khi gửi nội dung đến OpenAI API.")
+        else:
+            mp4_bytes = uploaded_mp4.getvalue() if uploaded_mp4 else b""
+            frames = []
+            transcript = transcript_input.strip()
+            transcript_source = "Transcript do người dùng nhập" if transcript else "Chưa có transcript"
+            try:
+                with st.spinner("Đang phân tích nội dung..."):
+                    if mp4_bytes:
+                        try:
+                            frames = extract_video_frames(mp4_bytes)
+                        except Exception as frame_error:
+                            if not transcript:
+                                raise
+                            st.warning(f"Không đọc được khung hình MP4; tiếp tục phân tích transcript: {frame_error}")
+                        if not transcript:
+                            try:
+                                transcript = transcribe_video_audio(mp4_bytes, openai_key.strip())
+                                transcript_source = "Phiên âm tự động từ MP4 qua OpenAI gpt-transcribe"
+                            except Exception as transcription_error:
+                                if not frames:
+                                    raise
+                                st.warning(f"Không phiên âm được âm thanh; tiếp tục phân tích khung hình, lời thoại sẽ ghi thiếu: {transcription_error}")
+                    result = analyze_video_content(openai_key.strip(), transcript, frames)
+                metrics_record = next((row for row in content_analysis["records"] if row["url"] == video_url), None)
+                title = video_title_input.strip() or title_by_url.get(video_url, "") or (uploaded_mp4.name if uploaded_mp4 else "Video chưa đặt tên")
+                analysis_key = video_url or f"file:{uploaded_mp4.name if uploaded_mp4 else title}"
+                st.session_state.setdefault("pean_deep_video_results", {})[analysis_key] = {
+                    "url": video_url,
+                    "title": title,
+                    "analysis": result,
+                    "metrics": ({key: metrics_record.get(key) for key in ("views", "likes", "comments", "shares", "engagement_rate", "collected_at", "source")} if metrics_record else None),
+                    "transcript_source": transcript_source,
+                    "visual_frames": len(frames),
+                    "analyzed_at": datetime.now(timezone.utc).isoformat(),
+                }
+                st.session_state.pop("pean_deep_content_strategy", None)
+                st.success("Phân tích xong. Kết quả đang nằm trong phiên hiện tại, không ghi vào SQLite.")
+            except Exception as exc:
+                st.error(f"Không phân tích được nội dung: {exc}")
+
+    deep_results = st.session_state.get("pean_deep_video_results", {})
+    if deep_results:
+        st.markdown(f"#### Video đã phân tích trong phiên này: {len(deep_results)}")
+        for item in deep_results.values():
+            with st.expander(f"{item['title']} · {item['url'] or 'không có URL'}"):
+                analysis = item["analysis"]
+                st.caption(f"Nguồn lời thoại: {item['transcript_source']} · Khung hình gửi: {item['visual_frames']} · Thời điểm: {item['analyzed_at']}")
+                metrics = item["metrics"]
+                if metrics:
+                    st.write("**Số liệu SQLite:** " + " · ".join(f"{METRIC_LABELS[key]}: {metrics[key]:,}" if metrics.get(key) is not None else f"{METRIC_LABELS[key]}: Chưa có dữ liệu" for key in ("views", "likes", "comments", "shares")))
+                    if metrics.get("engagement_rate") is not None:
+                        st.write(f"**Tương tác / lượt xem:** {metrics['engagement_rate']:.2%} · **Nguồn:** {metrics['source']} · **Snapshot:** {metrics['collected_at']}")
+                else:
+                    st.caption("Không tìm thấy URL khớp với snapshot video trong SQLite; chưa có số liệu hiệu suất để ghép.")
+                hook = analysis.get("hook_3_seconds", {})
+                st.markdown("**Hook 3 giây đầu**")
+                st.write(f"Lời thoại: {hook.get('spoken', 'Chưa đủ dữ liệu')} · Hình ảnh: {hook.get('visual', 'Chưa đủ dữ liệu')}")
+                st.caption(f"Bằng chứng: {hook.get('evidence', 'Chưa có')} · Độ tin cậy: {hook.get('confidence', 'Chưa đủ dữ liệu')}")
+                for key, label in (("topic", "Chủ đề"), ("message", "Thông điệp"), ("emotion", "Cảm xúc"), ("cta", "CTA")):
+                    st.markdown(f"**{label}**")
+                    st.json(analysis.get(key, {"status": "Chưa đủ dữ liệu"}))
+                st.markdown("**Cấu trúc kể chuyện**")
+                st.json(analysis.get("story_structure", []))
+                limitations = analysis.get("limitations", [])
+                if limitations:
+                    st.markdown("**Giới hạn**")
+                    for limitation in limitations:
+                        st.write(f"- {limitation}")
+
+        if len(deep_results) >= 2:
+            if st.button("Tìm điểm chung và tạo 5 ý tưởng dựa trên video đã phân tích", key="synthesize_deep_content"):
+                if not openai_key.strip():
+                    st.warning("Nhập OpenAI API key để tổng hợp.")
+                elif not consent_external:
+                    st.warning("Cần xác nhận trước khi gửi kết quả phân tích để tổng hợp.")
+                else:
+                    with st.spinner("Đang tổng hợp điểm chung và ý tưởng..."):
+                        try:
+                            strategy = synthesize_content_strategy(openai_key.strip(), list(deep_results.values())[:15])
+                            st.session_state["pean_deep_content_strategy"] = strategy
+                        except Exception as exc:
+                            st.error(f"Không tổng hợp được: {exc}")
+            strategy = st.session_state.get("pean_deep_content_strategy")
+            if strategy:
+                st.markdown("#### Điểm chung có bằng chứng")
+                for pattern in strategy.get("common_patterns", []):
+                    st.write(f"- **{pattern.get('pattern', 'Chưa đủ dữ liệu')}** · {', '.join(pattern.get('video_evidence', []))}")
+                st.markdown("#### 5 ý tưởng video tiếp theo")
+                for index, idea in enumerate(strategy.get("next_video_ideas", [])[:5], start=1):
+                    st.markdown(f"**{index}. {idea.get('idea', 'Ý tưởng chưa có mô tả')}**")
+                    st.write(f"Hook: {idea.get('hook', 'Chưa đủ dữ liệu')}")
+                    st.write("Dàn ý: " + " → ".join(idea.get("outline", [])))
+                    st.caption(f"Bằng chứng: {idea.get('evidence', 'Chưa nêu')} · Giả thuyết cần kiểm tra: {idea.get('test_hypothesis', 'Chưa nêu')}")
+                for limitation in strategy.get("limitations", []):
+                    st.caption(f"Giới hạn: {limitation}")
 
 with tab_report:
     st.subheader("Báo cáo phân tích")

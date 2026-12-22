@@ -24,6 +24,7 @@ SQLite cục bộ (data/pean_ai.sqlite3)
 - **Overview.csv:** lưu số liệu toàn kênh riêng vào `daily_channel_stats`, cập nhật/upsert theo ngày và vẽ biểu đồ lượt xem video, lượt xem hồ sơ, lượt thích, bình luận, chia sẻ.
 - **Lưu trữ:** SQLite trong `data/`; mỗi lần oEmbed thêm bản ghi lịch sử `public_observations`; mỗi dòng Studio thêm snapshot, không cập nhật đè snapshot cũ.
 - **Phân tích:** chênh lệch follower giữa snapshots và so sánh lượt xem trên/dưới trung vị giữa những video có snapshot. Đây là đánh giá tương đối; snapshot ở thời điểm khác nhau hạn chế khả năng so sánh.
+- **Phân tích nội dung sâu:** ghép MP4/transcript với số liệu SQLite. URL TikTok chỉ là liên kết tham chiếu; kết quả phân tích giữ trong phiên Streamlit, không ghi vào SQLite.
 
 ## Chạy trên MacBook
 
@@ -64,6 +65,12 @@ Nếu CSV Studio thực tế dùng tên cột khác, cần bổ sung bộ ánh x
 Tab TikTok Studio cũng nhận `Overview.csv` với các cột `Date`, `Video Views`, `Profile Views`, `Likes`, `Comments`, `Shares` (không phân biệt hoa thường). Dữ liệu được lưu riêng trong bảng `daily_channel_stats`; nhập lại cùng ngày sẽ cập nhật hàng đó thay vì tạo bản ghi trùng. Các ngày khác đã lưu được giữ nguyên.
 
 Export hiện tại có `Date` dạng tháng-ngày không kèm năm. PEAN AI giữ nguyên nhãn và dùng khóa ngày tháng `--MM-DD`, không tự suy ra năm. Vì vậy nếu nhập dữ liệu nhiều năm, cùng một tháng-ngày sẽ cập nhật cùng một hàng; cần export có năm để phân biệt ngày xuyên nhiều năm.
+
+### Phân tích nội dung video
+
+Trong tab **Phân tích nội dung**, chọn video đã nhập (hoặc nhập URL), rồi tải MP4 hoặc dán transcript. URL một mình không đủ để phân tích. MP4 được giải mã cục bộ thành khung hình mẫu và âm thanh; sau khi người dùng xác nhận, khung hình/transcript được gửi đến OpenAI API. Nếu chỉ nhập transcript, transcript được gửi để phân tích hook, chủ đề, thông điệp, cảm xúc, cấu trúc và CTA. Cần OpenAI API key; hiện không có backend AI phân tích cục bộ.
+
+Nhập key trong dashboard và tích checkbox đồng ý trước khi bấm phân tích. PEAN AI không ghi key, MP4, transcript hoặc kết quả phân tích vào SQLite; kết quả chỉ sống trong phiên hiện tại. API có thể phát sinh phí theo model/token; xem [bảng giá API](https://developers.openai.com/api/docs/pricing). MP4 chỉ gửi ảnh khung hình để phân tích thị giác; âm thanh được tách tạm trên máy rồi gửi riêng để phiên âm. Nếu transcript không có timestamp, hook 3 giây đầu được ghi là ước lượng từ phần mở đầu, không khẳng định thời điểm chính xác.
 
 ## Cấu trúc
 
