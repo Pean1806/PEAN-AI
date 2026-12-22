@@ -7,6 +7,7 @@ import re
 import sqlite3
 import pandas as pd
 import altair as alt
+from content_analysis import METRIC_LABELS, analyze_content
 from statistics import median
 from datetime import datetime, timezone
 from pathlib import Path
@@ -118,6 +119,40 @@ def read_snapshots() -> list[sqlite3.Row]:
 def read_daily_channel_stats() -> list[sqlite3.Row]:
     with connect() as db:
         return db.execute("SELECT * FROM daily_channel_stats ORDER BY sort_order, date").fetchall()
+
+
+def read_database_diagnostics() -> dict:
+    """Count database rows through a read-only connection; never initialize/write here."""
+    resolved_path = DB_PATH.resolve()
+    result = {"path": str(resolved_path), "videos": 0, "snapshots": 0, "daily_days": 0, "missing_tables": []}
+    if not resolved_path.is_file():
+        result["error"] = "Database file không tồn tại."
+        return result
+    uri = f"file:{quote(str(resolved_path))}?mode=ro"
+    db = sqlite3.connect(uri, uri=True)
+    try:
+        table_names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table, key in (("videos", "videos"), ("snapshots", "snapshots"), ("daily_channel_stats", "daily_days")):
+            if table not in table_names:
+                result["missing_tables"].append(table)
+                continue
+            result[key] = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+    finally:
+        db.close()
+    return result
+
+
+def detect_runtime_environment() -> str:
+    """Infer the hosting environment from the URL used to open this app."""
+    try:
+        host = (urlparse(st.context.url).hostname or "").casefold()
+    except Exception:
+        host = ""
+    if host == "streamlit.app" or host.endswith(".streamlit.app") or host.endswith(".streamlit.io"):
+        return "Streamlit Cloud"
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return "Local"
+    return "Không xác định" if host else "Không xác định (không đọc được URL phiên)"
 
 
 STUDIO_COLUMN_ALIASES = {
@@ -333,7 +368,7 @@ st.title("🌱 PEAN AI")
 st.caption("Trợ lý phân tích kênh TikTok @peannhatchu · Mục tiêu dài hạn: 500.000 followers")
 st.info("Dữ liệu thật được lấy từ nguồn đã ghi rõ. Ô trống nghĩa là chưa có dữ liệu; ứng dụng không tự tạo số liệu và không đăng, sửa hay xóa nội dung TikTok.")
 
-tab_overview, tab_public, tab_studio, tab_report = st.tabs(["Tổng quan", "Video công khai", "TikTok Studio", "Báo cáo"])
+tab_overview, tab_public, tab_studio, tab_analysis, tab_report = st.tabs(["Tổng quan", "Video công khai", "TikTok Studio", "Phân tích nội dung", "Báo cáo"])
 
 st.link_button("Mở hồ sơ TikTok @peannhatchu", "https://www.tiktok.com/@peannhatchu")
 
@@ -398,6 +433,7 @@ with tab_studio:
 
 videos = read_videos()
 snapshots = read_snapshots()
+content_analysis = analyze_content(videos=videos, snapshots=snapshots, limit=15)
 with tab_overview:
     st.subheader("Tình hình kênh")
     latest_followers = next((s["followers"] for s in reversed(snapshots) if s["followers"] is not None), None)
@@ -409,6 +445,18 @@ with tab_overview:
         st.progress(min(latest_followers / 500000, 1.0), text=f"{latest_followers:,} / 500.000 follower")
     else:
         st.warning("Chưa có dữ liệu follower từ TikTok Studio; tiến độ mục tiêu chưa thể tính.")
+    st.subheader("Chẩn đoán database")
+    diagnostics = read_database_diagnostics()
+    st.write(f"**Môi trường đang chạy:** {detect_runtime_environment()}")
+    st.code(diagnostics["path"], language=None)
+    d1, d2, d3 = st.columns(3)
+    d1.metric("Dòng videos", f"{diagnostics['videos']:,}")
+    d2.metric("Dòng snapshots", f"{diagnostics['snapshots']:,}")
+    d3.metric("Ngày daily_channel_stats", f"{diagnostics['daily_days']:,}")
+    if diagnostics.get("error"):
+        st.warning(diagnostics["error"])
+    if diagnostics["missing_tables"]:
+        st.caption("Bảng chưa tồn tại: " + ", ".join(diagnostics["missing_tables"]))
     st.subheader("Video và dữ liệu hiệu suất")
     if snapshots:
         st.dataframe([dict(s) for s in snapshots], use_container_width=True, hide_index=True)
@@ -438,6 +486,64 @@ with tab_overview:
                 col.altair_chart(chart, use_container_width=True)
     else:
         st.caption("Chưa có dữ liệu tổng kênh. Hãy nhập Overview.csv trong tab TikTok Studio.")
+
+with tab_analysis:
+    st.subheader("Phân tích nội dung")
+    st.caption("Phân tích snapshot mới nhất đã nhập cho mỗi video. Xếp loại dựa trên trung vị lượt xem của chính các video có dữ liệu; tỷ lệ tương tác chỉ tính khi có views, likes, comments và shares.")
+    if not content_analysis["records"]:
+        st.warning("Chưa có snapshot video trong SQLite. Hãy nhập Content.csv để tạo bảng xếp hạng và phân tích. Overview.csv là dữ liệu tổng kênh, không thay thế số liệu từng video.")
+    else:
+        st.write(f"**Video có snapshot:** {content_analysis['video_count']} · **Video đủ dữ liệu tính tỷ lệ tương tác:** {content_analysis['engagement_count']}")
+        median_cols = st.columns(4)
+        for col, metric in zip(median_cols, ("views", "likes", "comments", "shares")):
+            value = content_analysis["medians"].get(metric)
+            col.metric(f"Trung vị · {METRIC_LABELS[metric].lower()}", f"{value:,.1f}" if value is not None else "Chưa có dữ liệu")
+        if content_analysis["engagement_median"] is not None:
+            st.caption(f"Trung vị tỷ lệ tương tác của {content_analysis['engagement_count']} video đủ dữ liệu: {content_analysis['engagement_median']:.2%}.")
+
+        st.markdown("#### So sánh hiệu suất 15 video")
+        st.caption(f"Hiển thị {len(content_analysis['comparison'])} video có lượt xem, tối đa 15. Hạng của từng chỉ số được tính riêng trên video có chỉ số đó.")
+        comparison_rows = [{
+            "Video": row["title"], "URL": row["url"], "Post time / snapshot": row["collected_at"],
+            "Nguồn": row["source"], "Lượt xem": row["views"], "Hạng xem": row["rank_views"],
+            "Lượt thích": row["likes"], "Hạng thích": row["rank_likes"],
+            "Bình luận": row["comments"], "Hạng bình luận": row["rank_comments"],
+            "Chia sẻ": row["shares"], "Hạng chia sẻ": row["rank_shares"],
+            "Tương tác / lượt xem": f"{row['engagement_rate']:.2%}" if row["engagement_rate"] is not None else "Chưa đủ dữ liệu",
+            "Hiệu suất theo trung vị lượt xem": row["performance"],
+        } for row in content_analysis["comparison"]]
+        if comparison_rows:
+            st.dataframe(comparison_rows, use_container_width=True, hide_index=True)
+        else:
+            st.info("Chưa có lượt xem hợp lệ để tạo bảng top 15; các chỉ số khác vẫn có thể xếp hạng bên dưới.")
+
+        st.markdown("#### Xếp hạng theo từng chỉ số")
+        rank_cols = st.columns(2)
+        for index, metric in enumerate(("views", "likes", "comments", "shares")):
+            with rank_cols[index % 2]:
+                st.markdown(f"**{METRIC_LABELS[metric]}**")
+                ranked_rows = content_analysis["ranked"][metric]
+                if ranked_rows:
+                    st.dataframe([{"Hạng": row[f"rank_{metric}"], "Video": row["title"], "URL": row["url"],
+                                   METRIC_LABELS[metric]: row[metric], "Ngày": row["collected_at"]}
+                                  for row in ranked_rows], use_container_width=True, hide_index=True)
+                else:
+                    st.caption("Chưa có dữ liệu.")
+
+        st.markdown("#### Nhiều lượt xem nhưng tương tác thấp")
+        st.caption("Định nghĩa: lượt xem cao hơn trung vị lượt xem và tỷ lệ tương tác thấp hơn trung vị tỷ lệ tương tác; chỉ áp dụng khi có ít nhất hai giá trị so sánh.")
+        if content_analysis["high_reach_low_engagement"]:
+            st.dataframe([{"Video": row["title"], "URL": row["url"], "Lượt xem": row["views"],
+                           "Tương tác / lượt xem": f"{row['engagement_rate']:.2%}", "Ngày": row["collected_at"]}
+                          for row in content_analysis["high_reach_low_engagement"]], use_container_width=True, hide_index=True)
+        elif content_analysis["engagement_count"] < 2 or len(content_analysis["ranked"]["views"]) < 2:
+            st.info("Chưa đủ dữ liệu để so sánh lượt xem và tỷ lệ tương tác theo trung vị.")
+        else:
+            st.caption("Không có video nào thỏa đồng thời hai điều kiện theo các snapshot hiện có.")
+
+        st.markdown("#### Nhận xét và gợi ý bước tiếp theo")
+        for recommendation in content_analysis["recommendations"]:
+            st.write(f"- {recommendation}")
 
 with tab_report:
     st.subheader("Báo cáo phân tích")
